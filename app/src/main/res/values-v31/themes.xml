@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+        No windowSplashScreenAnimatedIcon on purpose.
+
+        Leaving the attribute out lets the system fall back to the icon of the
+        component that was launched — and the launcher entry point is the
+        activity-alias for today's date, not MainActivity. The splash therefore
+        draws today's badge from the first frame of the launch animation, at the
+        same size and in the same place the system uses for every other app.
+
+        Overriding it (with a blank vector, as 1.4 did) leaves the starting
+        window empty until Compose produces its first frame, which reads as a
+        dark page followed by an icon that arrives late.
+    -->
+    <style name="Theme.YsCalendar" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowBackground">@color/window_background</item>
+        <item name="android:windowSplashScreenBackground">@color/window_background</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+    </style>
+</resources>

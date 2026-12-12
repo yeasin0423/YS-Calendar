@@ -1,0 +1,136 @@
+name: Build unsigned release APK
+
+# Builds the release APK on a GitHub runner and leaves it as a workflow artifact.
+#
+# The APK is unsigned: no key is used here, not even the debug one. Sign it where
+# the key lives, then install:
+#
+#     apksigner sign --ks my-release.jks --out YS-Calendar-signed.apk \
+#         app-release-unsigned.apk
+#
+# Gradle already zipaligns the unsigned output (4-byte, with uncompressed .so
+# entries), so apksigner can run on it directly. Do not zipalign afterwards: it
+# rewrites the archive and invalidates the signature.
+#
+# Adapted from the F-Droid reproducible-build workflow, with three changes:
+#
+#   1. JDK 17, not 21. AGP 8.5.2 asks for 17, and compileOptions below pins the
+#      bytecode to 17 anyway; Gradle 8.9 runs on either.
+#   2. This project's release build type is wired to the debug keystore so a
+#      local `./gradlew assembleRelease` produces something installable straight
+#      away. CI removes that single line before building, which is what makes
+#      Gradle emit app-release-unsigned.apk instead of app-release.apk. The step
+#      fails loudly if the line ever moves, rather than quietly uploading a
+#      debug-signed APK.
+#   3. The R8 mapping file is uploaded too. Without it a crash report from a
+#      minified build is a wall of a.b.c.
+#
+# The Gradle wrapper downloads Gradle 8.9 from services.gradle.org and verifies
+# its SHA-256, so the build tool itself is not taken on trust.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  # Required so the workflow can publish a GitHub release for the run.
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          # Caches ~/.gradle between runs; the first build downloads the wrapper
+          # and the whole dependency graph, every later one starts warm.
+          cache: gradle
+
+      - name: Read the version
+        id: version
+        run: |
+          set -euo pipefail
+          NAME=$(awk -F'"' '/^[[:space:]]*versionName = / { print $2; exit }' app/build.gradle.kts)
+          CODE=$(awk -F'= *' '/^[[:space:]]*versionCode = / { print $2; exit }' app/build.gradle.kts)
+          if [ -z "$NAME" ] || [ -z "$CODE" ]; then
+            echo "Could not read versionName/versionCode from app/build.gradle.kts" >&2
+            exit 1
+          fi
+          echo "name=${NAME}" >> "$GITHUB_OUTPUT"
+          echo "code=${CODE}" >> "$GITHUB_OUTPUT"
+          echo "Building YS Calendar ${NAME} (${CODE}), unsigned"
+
+      # The build type signs with the debug key by default, so a local
+      # assembleRelease produces something installable. -Punsigned drops that
+      # config from the Gradle model itself — which is what makes AGP emit
+      # app-release-unsigned.apk, instead of this workflow rewriting the build
+      # file with sed and hoping the pattern still matches.
+      - name: Build the unsigned release APK
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease -Punsigned --no-daemon --stacktrace
+
+      # Three independent checks, because "unsigned" is the whole point of this
+      # workflow and a silently signed APK would still install.
+      - name: Verify the APK is unsigned and aligned
+        run: |
+          set -euo pipefail
+          APK=app/build/outputs/apk/release/app-release-unsigned.apk
+          test -f "$APK" || { echo "$APK not found" >&2; exit 1; }
+
+          if unzip -l "$APK" | grep -qiE 'META-INF/[^/]*\.(RSA|DSA|EC|SF)$'; then
+            echo "APK contains a signature block; refusing to upload" >&2
+            exit 1
+          fi
+
+          BT=$(ls -d "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/build-tools/* | sort -V | tail -1)
+          if "$BT/apksigner" verify "$APK" >/dev/null 2>&1; then
+            echo "apksigner accepted the APK; it is signed" >&2
+            exit 1
+          fi
+          "$BT/zipalign" -c -p 4 "$APK"
+
+          echo "unsigned, 4-byte aligned, $(stat -c%s "$APK") bytes"
+
+      - name: Show checksum
+        run: sha256sum app/build/outputs/apk/release/app-release-unsigned.apk
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: YS-Calendar-${{ steps.version.outputs.name }}-unsigned
+          path: app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: YS-Calendar-${{ steps.version.outputs.name }}-mapping
+          path: app/build/outputs/mapping/release/mapping.txt
+          if-no-files-found: warn
+
+      # Creates the GitHub release for this version. The APK is deliberately not
+      # attached: it is unsigned, and a release asset is the one thing people
+      # install without checking. Download it from the run's artifacts, sign it,
+      # then upload it here by hand.
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION_NAME="${{ steps.version.outputs.name }}"
+          TAG="v${VERSION_NAME}"
+          TITLE="YS Calendar ${VERSION_NAME}"
+          COMMIT_SHA=$(git rev-parse --short HEAD)
+          COMMIT_SUBJECT=$(git log -1 --pretty=%s)
+          COMMIT_BODY=$(git log -1 --pretty=%b)
+          BODY="Built from commit ${COMMIT_SHA}: ${COMMIT_SUBJECT}"
+          if [ -n "$COMMIT_BODY" ]; then
+            BODY="${BODY}"$'\n\n'"${COMMIT_BODY}"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; leaving it as it is."
+          else
+            gh release create "$TAG" --target "${{ github.sha }}" --title "$TITLE" --notes "$BODY"
+          fi

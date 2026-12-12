@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    YS Calendar — power management.
+
+    This is the sysconfig equivalent of Settings > Apps > YS Calendar >
+    Battery > Unrestricted: the package is exempt from Doze and from App
+    Standby buckets.
+
+    Reminders are AlarmManager alarms scheduled with setExactAndAllowWhileIdle,
+    which do fire during Doze, but at most about once per app per nine minutes;
+    a second reminder inside that window is deferred to the next maintenance
+    window. The exemption removes that deferral, and stops the system from
+    putting the app in a restricted standby bucket, which would also delay the
+    daily icon worker and the reminder reschedule worker.
+
+    This is a battery policy decision, not a correctness one. Delete this file
+    if you would rather keep the app doze-able and accept a reminder landing a
+    few minutes late. Etar ships the same entry.
+-->
+<config>
+    <allow-in-power-save package="com.ys.calendar" />
+</config>

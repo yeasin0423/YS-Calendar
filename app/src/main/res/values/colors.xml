@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Face of the launcher icon. The reference icon used pure white; it is
+         darkened here so the icon does not glare next to the rest of the dock. -->
+    <color name="ic_launcher_face">#EDEEF1</color>
+    <color name="ic_launcher_hairline">#DCDEE3</color>
+    <color name="window_background">#F4F4F7</color>
+</resources>

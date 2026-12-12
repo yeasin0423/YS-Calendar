@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    YS Calendar — which user types get the app.
+
+    FULL     the primary user.
+    PROFILE  managed / work profile. A work calendar is a real calendar, and
+             the app reads the Calendar Provider of whichever user it runs as,
+             so the work profile gets its own correct view.
+    CLONE    excluded. A clone profile is a second copy of an app the user
+             chose to clone, not a place to preinstall a calendar that would
+             arrive with its own empty data and its own 217 icon aliases.
+
+    Without this file the package is eligible for every user type, CLONE
+    included.
+-->
+<config>
+    <install-in-user-type package="com.ys.calendar">
+        <install-in user-type="FULL" />
+        <install-in user-type="PROFILE" />
+        <do-not-install-in user-type="android.os.usertype.profile.CLONE" />
+    </install-in-user-type>
+</config>

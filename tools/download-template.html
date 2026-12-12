@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YS Calendar — offline download</title>
+<style>
+  :root{
+    --bg:#0e0f12;
+    --surface:#171a1f;
+    --surface-2:#1e2229;
+    --line:#2a2f38;
+    --text:#eef1f6;
+    --muted:#8e97a6;
+    --accent:#4d8dff;
+    --accent-press:#3a76e0;
+    --good:#3ecf8e;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;padding:0}
+  body{
+    background:radial-gradient(1200px 600px at 50% -10%, #1b2130 0%, var(--bg) 55%) no-repeat, var(--bg);
+    color:var(--text);
+    font:400 15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+    padding:44px 20px 72px;
+    min-height:100vh;
+  }
+  .wrap{max-width:760px;margin:0 auto}
+
+  header{margin-bottom:34px}
+  .eyebrow{
+    display:inline-flex;align-items:center;gap:8px;
+    font-size:12px;letter-spacing:.14em;text-transform:uppercase;
+    color:var(--muted);margin-bottom:14px;
+  }
+  .dot{width:7px;height:7px;border-radius:50%;background:var(--good);box-shadow:0 0 0 4px rgba(62,207,142,.13)}
+  h1{font-size:32px;line-height:1.2;margin:0 0 10px;font-weight:650;letter-spacing:-.02em}
+  .sub{color:var(--muted);margin:0;max-width:60ch}
+  .sub b{color:#c9d1de;font-weight:500}
+
+  .card{
+    background:var(--surface);
+    border:1px solid var(--line);
+    border-radius:20px;
+    padding:22px;
+    margin-bottom:14px;
+    display:flex;gap:18px;align-items:center;
+  }
+  .icon{
+    flex:0 0 52px;height:52px;border-radius:14px;
+    display:grid;place-items:center;
+    background:linear-gradient(160deg,#24304a,#1a1f2b);
+    border:1px solid #2f3a4f;
+    font-size:22px;
+  }
+  .icon span{font-size:11px;letter-spacing:.09em;font-weight:700;color:#a3b4cc}
+  .meta{flex:1;min-width:0}
+  .name{font-weight:600;font-size:16px;letter-spacing:-.01em;word-break:break-all}
+  .desc{color:var(--muted);font-size:13px;margin-top:3px}
+  .hash{
+    font:400 11px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    color:#6d7a8d;margin-top:8px;word-break:break-all;
+  }
+  .hash span{color:#7d8a9e}
+
+  button.save{
+    flex:0 0 auto;
+    appearance:none;border:0;cursor:pointer;
+    background:var(--accent);color:#fff;
+    font:600 14px/1 inherit;
+    padding:13px 20px;border-radius:12px;
+    transition:background .15s ease,transform .08s ease;
+    min-width:118px;
+  }
+  button.save:hover{background:var(--accent-press)}
+  button.save:active{transform:scale(.97)}
+  button.save:disabled{background:#2b3444;color:#7d8a9e;cursor:default}
+  button.save.done{background:#1f3b30;color:var(--good)}
+
+  .status{font-size:12.5px;color:var(--good);margin-top:10px;min-height:0;display:none}
+  .status.show{display:block}
+
+  h2{font-size:13px;letter-spacing:.1em;text-transform:uppercase;color:var(--muted);margin:38px 0 14px;font-weight:600}
+
+  .mini{display:flex;gap:10px;flex-wrap:wrap}
+  .mini button{
+    appearance:none;cursor:pointer;
+    background:var(--surface-2);border:1px solid var(--line);color:#c3cbd8;
+    font:500 13px/1 inherit;padding:11px 15px;border-radius:10px;
+  }
+  .mini button:hover{border-color:#3a4454;color:#fff}
+
+  ul.changes{margin:0;padding:0;list-style:none}
+  ul.changes li{
+    position:relative;padding:11px 14px 11px 34px;margin-bottom:8px;
+    background:var(--surface);border:1px solid var(--line);border-radius:12px;
+    color:var(--muted);font-size:13.5px;
+  }
+  ul.changes li::before{
+    content:"";position:absolute;left:14px;top:19px;width:7px;height:7px;
+    border-radius:50%;background:var(--accent);
+  }
+  ul.changes b{color:#d5dce8;font-weight:600}
+  ol.steps{margin:0;padding-left:20px;color:var(--muted)}
+  ol.steps li{margin-bottom:9px}
+  ol.steps b{color:#d5dce8;font-weight:600}
+  code{
+    font:400 12.5px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    background:#20242c;border:1px solid var(--line);border-radius:6px;
+    padding:2px 6px;color:#b9c4d4;
+  }
+  .note{
+    margin-top:34px;padding:16px 18px;border-radius:14px;
+    background:#161b16;border:1px solid #24331f;color:#9fb39a;font-size:13px;
+  }
+  .note b{color:#cfe0c8}
+  @media (max-width:560px){
+    body{padding:30px 14px 56px}
+    h1{font-size:25px}
+    .card{flex-wrap:wrap;padding:18px}
+    .icon{flex-basis:44px;height:44px;font-size:19px}
+    button.save{width:100%;min-width:0}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <div class="eyebrow"><span class="dot"></span> self-contained · works offline</div>
+    <h1>YS Calendar {{VERSION}}</h1>
+    <p class="sub">The APK and the full source archive are <b>embedded inside this HTML file</b> as base64.
+    Nothing is fetched from a server — open the file, press a button, get the file. Save this page first,
+    then it works even with the network off.</p>
+  </header>
+
+  <div class="card">
+    <div class="icon"><span>APK</span></div>
+    <div class="meta">
+      <div class="name">{{APK_NAME}}</div>
+      <div class="desc">{{APK_SIZE}} · {{APK_KIND}} · minSdk 26 / targetSdk 34</div>
+      <div class="hash"><span>sha256</span> {{APK_SHA}}</div>
+    </div>
+    <button class="save" data-target="apk">Save APK</button>
+  </div>
+
+  <div class="card">
+    <div class="icon"><span>ZIP</span></div>
+    <div class="meta">
+      <div class="name">{{ZIP_NAME}}</div>
+      <div class="desc">{{ZIP_SIZE}} · full Gradle project · {{KT_COUNT}} Kotlin files</div>
+      <div class="hash"><span>sha256</span> {{ZIP_SHA}}</div>
+    </div>
+    <button class="save" data-target="zip">Save source ZIP</button>
+  </div>
+
+  <div class="status" id="status"></div>
+
+  <h2>What changed in {{VERSION}}</h2>
+  <ul class="changes">
+    <li><b>Any minute in the time picker</b> — the wheel offered every fifth minute only, so 18:37 was not selectable. It also truncated: opening an 18:37 event and pressing Done moved it to 18:35. Both fixed.</li>
+    <li><b>Reminders actually appear</b> — Android 13 made notifications a runtime permission and nothing ever asked for it. The app asks once on first launch, and Settings shows the state with a way back if it was denied.</li>
+    <li><b>Any reminder offset</b> — "Custom time…" in the reminder sheet: 7 minutes, 36 minutes, 1 hour 13, up to four weeks.</li>
+    <li><b>Works with no account, and with no calendar provider</b> — a local calendar is created on first run, and if the system provider is missing a built-in store takes over.</li>
+  </ul>
+
+  <h2>Documentation</h2>
+  <div class="mini">
+    <button data-target="readme">README.md · {{README_SIZE}}</button>
+    <button data-target="notes">YS-Calendar-notes.txt · {{NOTES_SIZE}}</button>
+    <button data-target="all">Save everything</button>
+  </div>
+
+  <h2>Installing the APK</h2>
+  <ol class="steps">
+    <li>Copy the APK to the phone, tap it, and allow <b>Install unknown apps</b> for your file manager when asked.</li>
+    <li>Or over USB: <code>adb install -r {{APK_NAME}}</code></li>
+    <li>Sign it with your own key first: <code>apksigner sign --ks my.jks --out signed.apk {{APK_NAME}}</code>. Play Protect may still warn — that is expected for a sideloaded build.</li>
+    <li>First thing to check: close the app fully, tap the icon — the date badge should be on screen from the first frame, with no dark page before it.</li>
+    <li>Then leave the phone overnight and confirm the launcher icon shows the new date.</li>
+  </ol>
+
+  <div class="note">
+    <b>If a download does nothing:</b> some browsers block a second file save from the same page without a prompt.
+    Allow “multiple downloads” when asked, or press the buttons one at a time with a short pause between them.
+  </div>
+
+</div>
+
+<script type="text/plain" id="b64-apk">{{APK_B64}}</script>
+<script type="text/plain" id="b64-zip">{{ZIP_B64}}</script>
+<script type="text/plain" id="b64-readme">{{README_B64}}</script>
+<script type="text/plain" id="b64-notes">{{NOTES_B64}}</script>
+
+<script>
+(function(){
+  var FILES = {
+    apk:    {node:'b64-apk',    name:'{{APK_NAME}}',       mime:'application/vnd.android.package-archive', label:'APK'},
+    zip:    {node:'b64-zip',    name:'{{ZIP_NAME}}', mime:'application/zip',                        label:'source ZIP'},
+    readme: {node:'b64-readme', name:'README.md',                  mime:'text/markdown',                          label:'README'},
+    notes:  {node:'b64-notes',  name:'YS-Calendar-notes.txt',      mime:'text/plain',                             label:'notes'}
+  };
+
+  function raw(key){
+    var el = document.getElementById(FILES[key].node);
+    return el ? el.textContent.replace(/\s+/g,'') : '';
+  }
+
+  function toBlob(key){
+    var b64 = raw(key);
+    if(!b64) throw new Error('payload missing for ' + key);
+    var bin = atob(b64);
+    var n = bin.length;
+    var bytes = new Uint8Array(n);
+    for(var i=0;i<n;i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], {type: FILES[key].mime});
+  }
+
+  function save(key){
+    var f = FILES[key];
+    var blob = toBlob(key);
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = f.name;
+    a.rel = 'noopener';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function(){ URL.revokeObjectURL(url); }, 120000);
+    return blob.size;
+  }
+
+  function human(bytes){
+    return bytes >= 1048576
+      ? (bytes/1048576).toFixed(2) + ' MB'
+      : (bytes/1024).toFixed(0) + ' KB';
+  }
+
+  var statusEl = document.getElementById('status');
+  function status(msg){
+    statusEl.textContent = msg;
+    statusEl.className = 'status show';
+  }
+
+  document.querySelectorAll('button.save').forEach(function(btn){
+    btn.addEventListener('click', function(){
+      var key = btn.dataset.target;
+      var original = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = 'Packing…';
+      setTimeout(function(){
+        try{
+          var size = save(key);
+          btn.textContent = 'Saved ✓';
+          btn.classList.add('done');
+          status('Saved ' + FILES[key].name + ' — ' + human(size) + '. Look in your Downloads folder.');
+          setTimeout(function(){
+            btn.disabled = false;
+            btn.classList.remove('done');
+            btn.textContent = original;
+          }, 2600);
+        }catch(e){
+          btn.disabled = false;
+          btn.textContent = original;
+          status('Could not build the file: ' + e.message);
+        }
+      }, 60);
+    });
+  });
+
+  document.querySelectorAll('.mini button').forEach(function(btn){
+    btn.addEventListener('click', function(){
+      var key = btn.dataset.target;
+      if(key === 'all'){
+        status('Saving four files — allow multiple downloads if prompted.');
+        ['apk','zip','readme','notes'].forEach(function(k, i){
+          setTimeout(function(){ try{ save(k); }catch(e){} }, i * 700);
+        });
+        return;
+      }
+      try{
+        var size = save(key);
+        status('Saved ' + FILES[key].name + ' — ' + human(size) + '.');
+      }catch(e){
+        status('Could not build the file: ' + e.message);
+      }
+    });
+  });
+
+  // Sanity check: report payload availability up front so a truncated copy is obvious.
+  var missing = Object.keys(FILES).filter(function(k){ return raw(k).length === 0; });
+  if(missing.length){
+    status('Warning: this copy is missing ' + missing.join(', ') + '. Re-download the HTML file.');
+  }
+})();
+</script>
+</body>
+</html>

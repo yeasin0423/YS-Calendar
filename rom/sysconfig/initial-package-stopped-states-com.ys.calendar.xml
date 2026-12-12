@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    YS Calendar — preinstalled in /system/product/app.
+
+    Android 14 and later start a preinstalled app that has never been launched
+    in the "stopped" state. A stopped package receives no implicit broadcasts,
+    and both of this app's background entry points are exactly that:
+
+        DateChangeReceiver   BOOT_COMPLETED -> enable today's icon alias
+        RescheduleReceiver   BOOT_COMPLETED -> re-arm the reminder alarms
+
+    Without this line, on a freshly flashed image the launcher keeps whatever
+    date was compiled into the APK, and no reminder is re-armed after a reboot,
+    until somebody opens the app. This is the same reason Etar ships this file
+    (added there in 2024, with LineageOS 21). On a release whose SystemConfig
+    does not know the tag, the unknown element is logged and skipped.
+-->
+<config>
+    <initial-package-state package="com.ys.calendar" stopped="false"/>
+</config>

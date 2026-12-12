@@ -1,0 +1,1071 @@
+YS-CALENDAR — BUILD NOTES, DESIGN DECISIONS AND COMMANDS
+========================================================
+
+Repository : (local) YS-Calendar
+Package    : com.ys.calendar
+Toolchain  : Kotlin 2.0.21 · AGP 8.5.2 · Gradle 8.9 · Compose BOM 2024.09.00
+             compileSdk/targetSdk 34 · minSdk 26 · Paparazzi 1.3.5
+Current    : versionName 1.4 · versionCode 5 (1.4a: build log)
+
+
+1. WHAT THIS FILE IS
+--------------------
+A record of how YS Calendar was built and why the non-obvious decisions were
+made, in the same spirit as the YS Calculator notes: enough that the work can be
+picked up later without reading the diff, and enough that a rebuild produces the
+same artifact.
+
+
+2. SCOPE
+--------
+Goal: rebuild Etar's functionality from scratch in Kotlin, with a One UI
+interface, and add a self-contained date-based launcher icon.
+
+Etar was read, not copied. It answered "what must a calendar do"; the answer was
+implemented against the same public contract Etar uses — the Android Calendar
+Provider — so both apps read and write the same rows and either can be removed
+without data loss.
+
+Kept: month/week/day/agenda, event CRUD, all-day and multi-day, RRULE with
+presets and a custom builder, per-occurrence edit and delete, "this and
+following" delete, reminders with snooze, multiple calendars and colours, account
+listing and sync, visibility toggles, search, holidays, week numbers, light/dark,
+accent colours, dynamic colour on Android 12+.
+
+Not done (documented in README): widget, ICS import/export, attendee editor UI,
+editable event time zone.
+
+
+3. DEPENDENCY POLICY
+--------------------
+Compose, activity-compose, lifecycle, DataStore, WorkManager, profileinstaller.
+Nothing else. No Hilt, no Room, no Navigation-Compose, no material-icons.
+
+The last one is the lesson from YS Calculator: material-icons-extended is ~10,000
+classes of path data and it cost two seconds of cold start before R8 was enabled.
+Here the 30 glyphs the UI needs are drawn as ImageVectors in YsIcons.kt on a 24dp
+grid at 1.8dp stroke — which also makes them look like one family instead of a
+bag of borrowed icons.
+
+No Room because the provider is already the database. No sync engine because the
+provider already has one. A calendar that wants to be someone's only calendar
+should not ship a second copy of the data.
+
+
+4. THE DYNAMIC ICON
+-------------------
+4.1 Mechanism
+    Android gives an app no way to draw its launcher icon at runtime. The only
+    supported mechanism is component switching, so the app ships 217 adaptive
+    icons — every (day 1..31) x (weekday SUN..SAT) — behind 217 activity-aliases.
+    Exactly one is enabled. Swapping is:
+
+        setComponentEnabledSetting(newAlias, ENABLED, DONT_KILL_APP)
+        setComponentEnabledSetting(oldAlias, DISABLED, DONT_KILL_APP)
+
+    No service, no permission, no runtime cost after the swap.
+
+4.2 Generation
+    tools/gen_icons.py pulls real glyph outlines out of Roboto with fontTools,
+    transforms them into SVG path data, and writes VectorDrawables. Text is
+    therefore vector geometry, not a font reference — the icons render correctly
+    on any device regardless of installed fonts.
+
+    Layout is derived from the supplied reference bitmap (192x192):
+        weekday cap height  29 px, centred at y = 38
+        numeral cap height  79 px, centred at y = 112
+        both optically centred on the vertical axis
+
+    Mapped into the 108dp adaptive layer at 0.48 scale, so the type stays inside
+    the squircle mask Samsung applies and inside a circular mask's safe area.
+
+4.3 Two deliberate departures from the reference
+    (a) The face was pure white. It is now #ECEDEF. Pure white glares next to a
+        dock of darker icons; #ECEDEF keeps the paper character at ~7% lower
+        luminance with no colour cast. The hairline (used only in the in-app
+        preview, since the launcher supplies the edge) is #DCDCE0.
+    (b) The reference is full-bleed. An adaptive icon is masked, so the type sits
+        at 85% of reference size. Anything larger gets its baseline clipped by a
+        circular mask.
+
+4.4 Keeping the date correct
+    Four triggers, because each covers a case the others miss:
+      Application.onCreate      cold start after the phone was off overnight
+      MainActivity resume       app running across midnight
+      DateChangeReceiver        BOOT_COMPLETED, DATE_CHANGED, TIME_SET,
+                                TIMEZONE_CHANGED, LOCALE_CHANGED, MY_PACKAGE_REPLACED
+      IconUpdateWorker          WorkManager one-shot at 00:05 plus a daily periodic,
+                                for devices that suppress DATE_CHANGED
+
+    A never-launched app receives no broadcasts, so the alias matching the build
+    date is enabled in the manifest and stored in values/icon_alias.xml. First
+    launch reads it as "previous" and swaps correctly.
+
+4.5 Gotchas
+    - Re-running tools/gen_icons.py rewrites AndroidManifest.xml from
+      tools/AndroidManifest.template.xml. Edit the template, never the manifest.
+    - The enabled alias is chosen at generation time from the build date, so a
+      regenerated manifest is dirty in git by design.
+    - Resource shrinking keeps the icons because the manifest references them.
+      R8 obfuscates the names (res/n_.xml), so grepping the APK for "ic_launcher"
+      finds nothing even when the icons are present.
+    - aapt2 dump badging reports no launchable-activity for an alias-only
+      launcher. That is a badging limitation, not a defect: launchers resolve
+      MAIN/LAUNCHER through queryIntentActivities, which does return aliases.
+      Verify with: aapt2 dump xmltree --file AndroidManifest.xml … | grep -c
+      'enabled(0x0101000e)=true'   → expect 1 alias.
+
+
+5. DATA LAYER NOTES
+-------------------
+5.1 Instances, not Events, for everything on screen
+    Instances is the provider's own expansion. Using it means a rule written by
+    Google Calendar, Etar or Samsung renders identically here, including EXDATE,
+    RDATE and override rows. Recurrence.kt never expands anything.
+
+    Instances inherits EventsColumns and CalendarColumns, so TITLE, ALL_DAY,
+    RRULE, EVENT_LOCATION, STATUS, SELF_ATTENDEE_STATUS and EVENT_TIMEZONE are
+    all queryable — the same projection Etar uses.
+
+5.2 All-day events are UTC
+    DTSTART/DTEND for an all-day event are stored at UTC midnight, which is what
+    every other calendar app expects. Consequently:
+        display day  = LocalDate.ofInstant(start, UTC)
+        write        = local date atStartOfDay(UTC)
+    Mixing this up is how all-day events slide a day in negative offsets.
+
+5.3 Recurring edits
+    "All events"          → UPDATE the parent row.
+    "This event only"     → INSERT a new row with ORIGINAL_ID +
+                            ORIGINAL_INSTANCE_TIME, RRULE null.
+    "This and following"  → UPDATE the parent's RRULE with UNTIL = instance - 1s
+                            (COUNT dropped, since the two cannot coexist), then
+                            delete overrides at or after the instance.
+    Deleting one instance  → INSERT a row with STATUS_CANCELED, ORIGINAL_ID and
+                            ORIGINAL_INSTANCE_TIME. The provider hides the
+                            original occurrence.
+
+    The editor therefore has to know *which* occurrence was tapped: Nav.Editor
+    carries the instance begin, and the draft stores it as originalInstanceTime.
+
+5.4 Local calendar
+    If the device has no writable calendar at all, one is created through the
+    sync-adapter entry point (CALLER_IS_SYNCADAPTER=true, ACCOUNT_TYPE=LOCAL).
+    That is how AOSP does it and it needs no account.
+
+5.5 Reminders
+    Read from the provider (so an alarm set elsewhere is honoured), turned into
+    exact AlarmManager alarms for the next 14 days, one per occurrence per
+    reminder. Request codes are derived deterministically from
+    (eventId, instanceStart, minutes) so re-scheduling replaces rather than
+    duplicates. Falls back to setWindow when exact alarms are not permitted.
+
+
+6. HOLIDAYS
+-----------
+Etar delegates holidays to a separate provider app. YS Calendar computes them:
+
+    Fixed(date, observed)      US/UK/AU "observed" shift: Sat -> Fri, Sun -> Mon
+    Nth(month, dow, n)         MLK, Thanksgiving, Coming of Age, …
+    Easter(offsetDays)         Good Friday, Easter Monday, Ascension, …
+    After(month, day)          Victoria Day (Monday after 24 May)
+    Islamic(key)               table for 2024-2031, because these cannot be derived
+
+Countries: US, GB, CA, DE, FR, IN, BD, JP, AU. Easter uses the anonymous
+Gregorian computus. Islamic dates are accurate to about a day (moon sighting).
+
+Holidays render as read-only all-day items: the day number turns red and the
+holiday name replaces the event bars in the month cell.
+
+
+7. UI NOTES
+-----------
+7.1 Month grid
+    Always six rows. Variable row counts made the pager change height mid-swipe
+    and re-measure every cell; six fixed rows plus a fixed 300dp band removed it.
+    Cell: 3dp top pad + 28dp circle + 2dp + up to three 13x3dp bars = 46dp inside
+    a 50dp row. The today circle is 2dp larger than the selected circle, so both
+    fit their bars.
+
+7.2 Pager / anchor sync
+    baseMonth = YearMonth.now(), page = CENTER + monthsBetween(base, anchor).
+    The first version subtracted CENTER from baseMonth *and* subtracted it again
+    in the page mapping, putting the pager 100 years in the past. The anchor
+    LaunchedEffect then animated forward, which looked fine in the app but made
+    the screenshot suite render 1926.
+
+7.3 Week/day time grid
+    One ScrollState shared by two scroll containers: the hour gutter is a
+    verticalScroll(enabled = false) mirror of the real grid, so the labels cannot
+    drift. A 22dp headroom above both keeps the 12 AM label from being clipped.
+    Labels are lifted 6dp so they sit centred on their hour line.
+    Overlap: cluster by overlap, pack into lanes greedily, share the lane count
+    across the cluster, so two 10:00 meetings sit side by side at half width.
+
+7.4 Motion
+    Mode switch: 180ms fade + 12dp vertical drift, outgoing gone in 120ms.
+    Nav push: 240ms slide from 1/5 width + fade. Cards and buttons: spring press
+    to 0.97–0.985. Sheets: Material3 slide with a 28dp top radius.
+
+
+8. COMMANDS
+-----------
+Environment
+  export ANDROID_HOME=/opt/android-sdk
+  export JAVA_HOME=/root/.sdkman/candidates/java/current
+
+Build
+  ./gradlew :app:assembleDebug
+  ./gradlew :app:assembleRelease --no-daemon -Dorg.gradle.jvmargs="-Xmx4g"
+
+  Note: the release build runs R8 over ~200k classes of Compose. The default
+  3g heap crashed the daemon once; 4g and --no-daemon fixed it.
+
+Screenshots (JVM, no device)
+  ./gradlew recordPaparazziDebug            # write app/src/test/snapshots/images
+  ./gradlew verifyPaparazziDebug            # compare
+
+Icons
+  python3 tools/gen_icons.py                # rewrites 217+217 files and the manifest
+
+Inspect
+  $ANDROID_HOME/build-tools/34.0.0/aapt2 dump badging \
+      app/build/outputs/apk/release/app-release.apk | head -8
+  $ANDROID_HOME/build-tools/34.0.0/aapt2 dump xmltree --file AndroidManifest.xml \
+      app/build/outputs/apk/release/app-release.apk | grep -c 'enabled(0x0101000e)=true'
+  $ANDROID_HOME/build-tools/34.0.0/apksigner verify --print-certs \
+      app/build/outputs/apk/release/app-release.apk
+
+Sign for distribution (use one key forever)
+  $ANDROID_HOME/build-tools/34.0.0/apksigner sign \
+      --ks release.jks --ks-key-alias <alias> \
+      --out YS-Calendar-1.0.apk app/build/outputs/apk/release/app-release.apk
+
+Package the source
+  rm -rf /tmp/pkg && mkdir -p /tmp/pkg
+  cp -a . /tmp/pkg/YS-Calendar
+  cd /tmp/pkg && rm -rf YS-Calendar/{.git,app/build,build,.gradle,.kotlin,local.properties}
+  zip -qr YS-Calendar-1.0-source.zip YS-Calendar
+
+
+9. NUMBERS
+----------
+  Kotlin            27 files, ~7,500 lines
+  Resources         1.8 MB (mostly the 434 generated icon vectors)
+  Release APK       1,785,220 bytes
+  Aliases           217, one enabled
+  Screens           19 Paparazzi surfaces
+
+
+10. STILL ON THE TABLE
+----------------------
+  - Home-screen widget (month grid + agenda) via Glance.
+  - ICS import/export through FileProvider (paths already declared).
+  - Attendee editor UI (the Attendees read/write path exists).
+  - Time zone picker for events.
+  - Move UI strings into strings.xml and add locales.
+  - Baseline profile generated from a macrobenchmark rather than hand-written.
+  - ABI splits: the APK still carries four copies of libandroidx.graphics.path.so.
+
+
+11. REVISION 1.1 — WHAT THE DEVICE TAUGHT US
+--------------------------------------------
+  The user ran 1.0 on a Samsung phone and came back with nine items. Each one
+  turned out to have a mechanical cause, which is the useful part.
+
+  a) "The icon is zoomed."
+     Adaptive icons are not drawn at 108dp. The launcher scales the canvas by
+     1.5 and masks it, so the visible window is 72dp. 1.0 laid the type out at
+     0.48 x the 192px reference = 92dp of content inside a 72dp window. The
+     weekday initials sat under the mask edge. Fix: SCALE = 72/192 = 0.375.
+
+     Why the screenshot suite missed it: launcherIcon() drew a 108dp tile and
+     clipped it to a 108dp rounded square, i.e. the whole canvas, not the mask.
+     It looked perfect. The new test does what the launcher does —
+     requiredSize(144dp) inside a 96dp clip — and the zoom was obvious at once.
+
+     requiredSize, not size: Modifier.size() is coerced by incoming constraints,
+     so a 144dp child inside a 96dp box silently becomes 96dp. That is the
+     second reason the first attempt at the test still looked wrong.
+
+  b) Scroll position reset on every return from a sub-screen.
+     Each settings screen called rememberScrollState() itself, and AppRoot
+     swaps screens with AnimatedContent, which disposes the outgoing content
+     including its saveable state. Nothing survives. Fix: a
+     MutableMap<String, ScrollState> in AppRoot, one entry per screen, passed
+     down. Hoisting beats SaveableStateHolder here because the map also survives
+     process death mid-session in a way the naive version does not.
+
+  c) Launch animation showed a generic calendar.
+     The Android 12 splash icon is a static drawable and cannot know the date.
+     Two options: accept a stock glyph, or draw nothing and paint the date
+     yourself. Chose the second: windowSplashScreenAnimatedIcon points at a
+     1x1 transparent vector, and LaunchSplash() draws AppIconBadge(masked)
+     for 420ms. The badge takes its type sizes from the icon geometry
+     (cap / 0.711), so splash and launcher agree to within a pixel.
+
+  d) "Too much empty space under the month grid."
+     The grid was a fixed 300dp and the day panel took weight(1f), so a day
+     with one event left ~400dp of white. Now the grid takes weight(1f) and the
+     panel wraps its content up to 50% of the screen. Trade-off: on a tall
+     phone the six rows stretch to ~74dp each, which reads airy. Capping the
+     grid would put the void back, so the stretch stays.
+
+  e) Holiday names in day cells were unreadable.
+     At 360dp a cell is 51dp wide; a 9.5sp name rendered as two red smudges.
+     Now a 5dp dot, and the name is already spelled out in the day panel
+     header. Less information in the grid, more legible grid.
+
+  f) Month title clipped to "December 20..." on a 360dp phone.
+     30sp + five 36dp icon buttons do not fit. Title is headlineLarge (27sp)
+     with ellipsis, and week/day titles are compact ("20 - 26 Dec", "24 Dec")
+     because they carry five buttons, not three.
+
+  g) Name truncated under the icon ("YS Calen...").
+     The application label and the launcher label are now different strings:
+     app_name = "YS-Calendar" (app info, recents, settings), launcher_name =
+     "Calendar" (the 217 aliases). aapt2 badging confirms both.
+
+  h) Dynamic colour by default.
+     useSystemAccent now defaults to true in both the Settings data class and
+     the DataStore read, so a fresh install follows the wallpaper palette and
+     the nine seeds become an override. On API < 31 the seed blue is used.
+
+  i) Type and controls ~13% larger across the board.
+
+  Numbers after 1.1
+    Release APK       1,783,085 bytes
+    Screens           22 Paparazzi surfaces
+    Type scale        body 15.5sp, titles 17-19sp, month title 27sp
+
+
+12. REVISION 1.2 — MEASURING INSTEAD OF GUESSING
+-----------------------------------------------
+  "i feel like the date is not properly in middle, i am not sure, please see it"
+
+  This is the sentence that decided the method for this round. Instead of
+  looking at the render and forming an opinion, the PNG was loaded into numpy,
+  the face disc was found by colour, and the ink offsets were printed:
+
+      circle centre (141.0, 161.0), diameter 168 px
+      weekday ink   centre y = 109.5   (-51.5 px, -30.7% of the tile)
+      numeral ink   centre y = 175.0   (+14.0 px,  +8.3% of the tile)
+      block         centre y = 153.5   ( -7.5 px,  -4.5% of the tile)
+
+  So the block was 4.5% high, and the gap above the weekday (20 px) was visibly
+  smaller than the gap below the numeral (35 px). That is exactly what the eye
+  was picking up.
+
+  Root cause: the 192 px reference puts its type block at y = 87.5, i.e. 4.4%
+  above the optical centre — a deliberate optical correction for a large glyph
+  sitting under a small one. The generator reproduced that offset faithfully,
+  which was correct as geometry and wrong as a result.
+
+  Fix: centre each run on its INK box (fontTools BoundsPen), then shift both
+  runs as a unit so the union ink box is centred in the 72 dp window.
+
+  Why ink and not advance: Roboto digits are tabular, so "1" occupies a full
+  advance while its ink is a narrow sliver. Advance centring put a lone 1 off to
+  the left. On the regenerated set the horizontal offsets are now -0.5 to -1.0 px
+  at 112 px tile size, i.e. rounding error.
+
+  Result, same measurement on the new render:
+      block offset  -0.9%  (was -4.5%)
+      gaps above/below  18 / 19 px  (was 20 / 35)
+
+  THE ICON THAT WAS NOT THE ICON
+  AppIconBadge used to redraw the icon with Compose Text: cap heights derived
+  from the vector geometry, divided by Roboto's 0.711 cap ratio. Clever, and
+  wrong in the way clever things are — it matched to within "looks about right".
+
+  It now draws the actual generated VectorDrawable. gen_icons.py emits
+  IconVectors.kt, a 31x7 table of R.drawable ids, so the lookup is a compiled
+  constant rather than getIdentifier() at runtime. The badge scales the 108 dp
+  layer by 1.5 and clips to the tile, which is what a launcher does.
+
+  One consequence worth knowing: the splash, the permission screen, the recents
+  thumbnail and the launcher now all show the same pixels, because they are the
+  same resource.
+
+  "DYNAMIC ICON EVERYWHERE"
+  Etar appears to do this on Samsung because Samsung's framework has a hook that
+  third-party apps do not: android:icon is a resource, and Settings > Apps reads
+  it straight from the APK. There is no runtime API. Options were:
+
+    a) leave the generic glyph           - what 1.1 did
+    b) stamp android:icon with build day - what 1.2 does
+    c) claim it works                    - no
+
+  (b) means a fresh install shows the correct date in app info, and every
+  release refreshes it. After midnight it is stale until the next release, which
+  is stated in the README rather than hidden. The launcher, splash and badge are
+  live.
+
+  WHAT THE SCREENSHOTS ACTUALLY SHOWED
+  Four images, and it was worth reading them before touching code:
+
+    02:08  launcher, icon centred-ish  -> the centring item above
+    02:12  month view, circle on the FAB          -> "make this button smaller"
+    02:19  month view, circle on the panel's "+"  -> "remove this button"
+    02:25  week view, circle on the hour gutter   -> "these text colours"
+
+  The gutter was the giveaway: 8 AM ... 6 PM in inkFaint (#6C727C) on pure black
+  is 3.4:1. It is now inkMuted, and both greys were re-tuned for 4.5:1 in each
+  theme rather than only where the circle was.
+
+  TWO BUGS THE WEEK VIEW WAS HIDING
+  - Weekday labels were .take(2) on "SUNDAY" -> "SU", "MO". On a seven-column
+    strip at 360 dp, SU/SA is a coin toss. Now .take(3) at 10.5 sp, which fits
+    (42.5 dp column, ~24 dp of text).
+  - Holiday chips live in a day column ~42 dp wide. "Christmas Day" cannot fit
+    there in any number of lines. Holidays are now lifted out of the all-day
+    band and printed full width under the strip: "Fri 25 - Christmas Day".
+    All-day chips still truncate; holidays no longer do.
+
+  LAYOUT ARITHMETIC THAT MATTERS
+  The panel used to take up to 50% of the height, so seven events squeezed the
+  month grid to half a screen and the cells became unreadable. It is now capped
+  at 38% and scrolls (LazyColumn inside heightIn). The grid is weight(1f), so it
+  gets 62% at worst and everything left over on a quiet day. Both complaints —
+  "too much empty space" (1.1) and "don't shrink the calendar" (1.2) — are the
+  same constraint seen from two sides, and this is the version that satisfies
+  both.
+
+  PARITY PASS
+  Read Etar's editor and settings, then filled the gaps that were real:
+    - Guests: add/remove by email, RSVP state shown. Written through
+      Attendees; no contact picker, no free/busy, no invite (the sync adapter
+      sends those).
+    - Privacy: default / public / private -> Events.ACCESS_LEVEL.
+    - Time zone: searchable list over ZoneId.getAvailableZoneIds(), not a
+      shortlist.
+    - Duplicate as new event (Etar does not have this; Google Calendar does).
+  Still absent: widget, ICS import/export. Documented, not glossed.
+
+  PERFORMANCE
+    - The month grid used to sort and de-duplicate inside the draw lambda, i.e.
+      once per cell per frame. It is now one pass over the events into a
+      Map<Long, List<Color>>, remembered on the event list.
+    - DateFormat.is24HourFormat was read inside every event row; hoisted to the
+      screen.
+    - The bars/label lambdas passed into the pager are remembered, so a
+      selection change no longer invalidates all three pages.
+
+  Numbers after 1.2
+    Release APK       1,814,653 bytes
+    Screens           23 Paparazzi surfaces
+    Icon offset       block -0.9% of the tile (was -4.5%)
+    Face              #EDEEF1
+
+13. REVISION 1.3 — THE GRID OWNS ITS HEIGHT
+-------------------------------------------
+  "move the calendar from the days and the dates to this marked area, and this
+   area should be fixed, events area will never shrink or extend it"
+
+  Two screenshots of the same screen, one with no events and one with an event,
+  and the six rows of dates sat at different heights in each. The day panel was
+  growing and the grid was paying for it.
+
+  WHY IT MOVED
+  The grid was Modifier.weight(1f) and the panel was heightIn(max = 38%) around
+  content that wrapped to its natural height. So the panel was a "shrink to fit,
+  up to 38%" box and the grid was "everything else". An empty day made the panel
+  130 dp and a five-event day made it 190 dp, and the six rows re-divided the
+  difference. Nothing was wrong with either component; the contract between them
+  was wrong.
+
+  THE CONTRACT NOW
+      grid height  = f(window width, window height)     never f(events)
+      panel height = what is left                        always scrolls
+
+  Concretely, in MonthBody:
+
+      column    = (maxWidth - 12.dp) / 7
+      preferred = (column * 1.32).coerceIn(38.dp, 74.dp)   // square-ish cells
+      gridMax   = (maxHeight - header - 152.dp)            // keep 152 dp for the panel
+      gridH     = min(preferred * 6, gridMax)
+
+  The 74 dp cap is what the device screenshots measured (rows were ~77 dp), and
+  the 152 dp floor is a header plus two event rows — enough that the panel is
+  always usable, small enough that the grid is never squeezed.
+
+  The cells no longer carry a size of their own either. MonthGrid reads the
+  height it was given with BoxWithConstraints, divides by six, and derives the
+  day circle (rowH - 14, clamped 20..34) and the number of event bars (3 above
+  54 dp, 1 above 34 dp, none below). One grid, three sizes: 72 dp rows in
+  portrait, 42 dp in landscape, 42 dp inside the date picker — no constants.
+
+  VERIFIED BY PIXEL, NOT BY EYE
+      monthBusy vs monthSparse, both 461x1000:
+        first differing row   435   (the selected day's circle)
+        day panel top edge    607 in both
+
+  ROTATION
+  In landscape the single column had ~250 dp for the body: six weighted rows of
+  41 dp each, holding a 34 dp circle plus bars, so cells overflowed their rows
+  and drew over each other, and the panel's heightIn pushed it past the bottom
+  bar. It is now two panes — grid left at weight 1.05, panel right at weight 1 —
+  and the row height is (maxHeight - header) / 6, clamped 26..64.
+
+  Sheets had the same disease in a different place: ModalBottomSheet measures its
+  content against the window and clips the top when the content is taller, which
+  is exactly what the repeat picker is in landscape. YsSheet now caps at 90% of
+  the window and scrolls.
+
+  The week/day time grid had a quieter bug: the hour gutter and the event grid
+  were two separate scrollables pinned together through one ScrollState (the
+  gutter's was disabled). Two layouts, two draws, and a pixel of drift. They are
+  now one verticalScroll containing both, so they cannot disagree.
+
+  SPEED
+  Nothing here was a rewrite; it was a list of things running in the wrong place.
+
+    - DateTimeFormatter.ofPattern parses its pattern every call, ~40 us. EventRow
+      formatted twice per row, the agenda once per visible row per frame. Now one
+      ConcurrentHashMap keyed by locale + pattern.
+    - The month cell called LocalDate.ofEpochDay three times per cell inside
+      composition: 42 cells, three pages kept alive by the pager, every tap on a
+      date. Now a List<MonthCell> in a remember keyed on the month, and MonthCell
+      is @Immutable so a cell that did not change is skipped.
+    - animateDpAsState per cell animated the selection circle between 32 and
+      34 dp. 126 animations, two visible pixels. Removed.
+    - CalendarUiState is a data class holding Lists, which Compose cannot prove
+      stable, so any state change re-ran the top bar, the bottom bar and all
+      three pager pages. @Immutable on the state and on EventItem/CalendarInfo.
+    - The agenda asked eventsOn() for 120 consecutive days; each call filtered
+      and sorted the entire event list. One lazy day-index per state instead.
+    - Colour decoration and holiday expansion ran on the main thread between two
+      frames, after the provider query returned. Moved to Dispatchers.Default.
+    - Application.onCreate called WorkManager.getInstance() three times, which
+      opens WorkManager's database on the main thread before the activity exists.
+      Moved to a MIN_PRIORITY thread, together with the icon swap.
+    - The launch splash held the first frame for 420 ms. 220 ms.
+    - EventRow rebuilt its metadata string on every recomposition; remembered.
+
+  Numbers after 1.3
+    Release APK       1,814,653 bytes
+    Screens           33 Paparazzi surfaces (10 landscape)
+    Grid rows         74 dp portrait / 42 dp landscape / 42 dp picker
+    Panel top edge    607 px on an empty day and on a five-event day
+
+14. REVISION 1.4 — OPTICAL CENTRE AND AIR UNDER THE TITLE
+--------------------------------------------------------
+  "see the app icon, it's geometrically in center, but visually it is not, it
+   feels like it's closer to the right edge"
+  "i want more space between the December 2026 header and the weekday labels,
+   something like this in all the view like month, week etc"
+
+  THE ICON
+  The user's diagnosis was exact, so it was worth measuring before touching it.
+  Rendering the 113 px icon and taking the ink box:
+
+      THU 24   ink x 35-105, tile 14-126   left gap 21, right gap 21
+
+  Dead centre, to the pixel, on all five sampled dates. And still wrong, because
+  the box is not the composition. Two things sit inside it:
+
+    - the right-hand edge of a date is nearly always a stem or a crossbar
+      ("1", "4", "7", and every date ending in them)
+    - the left-hand edge is nearly always a curve ("2", "3", "5", "6")
+
+  A stem is a hard vertical the eye treats as a wall; a curve tangent is not.
+  So the ink's centre of mass sits right of the box's centre, and the eye
+  centres on the mass. Measured on the same icons: +1.09 px for "24", +2.16 for
+  "1", +0.47 for "31".
+
+  FIRST ATTEMPT, REJECTED
+  An edge-hardness metric: measure how tall the ink is at the extreme left and
+  right of the run, and shift by half the difference. Wrong for Roboto's "4",
+  whose crossbar sticks out 3.7 units past the stem — the extreme right column
+  is only 4 units tall, so "4" measured as a soft edge and got no correction.
+  The band has to be widened to catch the stem, and once it is wide enough to
+  catch the stem on a two-digit date it has swallowed half the first digit.
+  Deleted rather than patched.
+
+  WHAT SHIPPED
+  Exact area centroid of the glyph outlines (shoelace over flattened contours,
+  holes carrying the opposite winding), minus the box centre:
+
+      bias = centroid_x - bbox_centre_x
+      shift = -min(1.8, max(0, bias * 1.4))
+
+  Capped at 1.8 units of the 72-unit window (2.5 %), and clamped to one
+  direction. A date whose mass sits left of its box ("27", bias -1.18) is not
+  what reads wrong, and pulling it right would only move the complaint.
+
+  Measured shifts, in window units:
+
+      1  -1.80 (capped)      24  -0.90      9   -0.91
+      4  -1.80 (capped)      31  -1.57      2   -0.32
+      10 -1.80 (capped)      17  -1.01      27   0
+      11 -1.80 (capped)      20  -1.65
+
+  The label rides the same axis as the numeral. Two independently centred lines
+  look ragged the moment one of them is nudged.
+
+  Verified in the render: "24" now sits at left gap 20 / right gap 23 instead of
+  21/21, and the vertical gaps are 18/18 on every date (the vertical was already
+  centred on the union of the two ink boxes and needed nothing).
+
+  New tools, both kept:
+      tools/icon_sheet.py        all 31 dates on one sheet with a centre line
+      tools/icon_center_test.py  one date across a range of manual shifts
+
+  THE SPACING
+  WeekdayHeader had 4 dp of vertical padding and sat directly under a title
+  that is 28 sp: the labels read as part of the heading rather than as the top
+  of the grid. Now 12 dp above and 6 dp below.
+
+  The week strip is a different composable (WeekdayStrip, in TimeGridView) and
+  got 10 dp above / 4 dp below. Day and agenda have no weekday row at all, so
+  they got 8 dp of spacer under the title instead — the point is that all four
+  views have the same distance from heading to content.
+
+  The month grid is measured from the window, so the taller header had to come
+  out of the same budget or the grid would have overflowed the panel:
+
+      headerH  26 dp -> WEEKDAY_HEADER_H = 34 dp
+      gridMax  maxHeight - headerH - 152 dp
+
+  Re-measured after the change, on three snapshots (empty day, one event, five
+  events): the day panel's top edge is y = 619 in all three, and the grids are
+  byte-identical above row 447. The contract still holds; everything moved down
+  by the 8 dp the header gained.
+
+  Numbers after 1.4
+    Release APK       1,814,625 bytes
+    Screens           33 Paparazzi surfaces (10 landscape)
+    Panel top edge    619 px on an empty day, a five-event day, a seven-event day
+    Icon shift        -0.90 u ("24") to -1.80 u ("1", "11"), never positive
+
+15. REVISION 1.4a — THE BUILD LOG
+--------------------------------
+  A CI run pasted the whole release log and asked for the warnings to be fixed.
+  Three kinds of line, and only two of them were ours.
+
+  THE MANIFEST WARNING
+
+      AndroidManifest.xml:29 Warning: uses-permission#READ_CONTACTS was tagged
+      to remove other declarations but no other declaration present
+
+  A tools:node="remove" removes a declaration that some *other* manifest merges
+  in. Nothing on the classpath declares READ_CONTACTS any more (an older
+  androidx.work did), so the node removed nothing and the merger reported the
+  contradiction. Deleted, together with xmlns:tools, which then had no user —
+  and tools/AndroidManifest.template.xml was fixed the same way, because that is
+  what actually generates this file and it would have put both lines back.
+
+  Checked in the artifact, not the source: aapt2 dump permissions on the release
+  APK lists 14 uses-permission entries and READ_CONTACTS is not among them.
+
+  THE KOTLIN WARNING
+
+      ReminderReceiver.kt:98:94 Condition is always 'true'
+
+  The line was
+
+      DateX.timeRange(start, start + 3_600_000L,
+          DateX.zone() != null && DateFormat.is24HourFormat(context))
+
+  DateX.zone() is `fun zone(): ZoneId`. A ZoneId is not nullable, so the guard
+  was a constant true and the compiler folded it. Removed, and the format call
+  hoisted to `val use24h` because it was being evaluated inside an argument list
+  that reads better without it.
+
+  THE SEVEN INFO LINES — NOT OURS, NOT FIXABLE
+
+      Info: Proguard configuration rule does not match anything:
+        `-keepclassmembers class j$.util.concurrent.ConcurrentHashMap { ... }`
+
+  Source: desugar_jdk_libs_configuration-2.0.4.jar, desugar.json, key
+  "shrinker_config". The whole block:
+
+      -keepclassmembers class j$.** extends java.io.Serializable { ... }
+      -keepclassmembers class j$.util.concurrent.ConcurrentHashMap$TreeBin { int lockState; }
+      -keepclassmembers class j$.util.concurrent.ConcurrentHashMap { int sizeCtl; ... }
+      -keepclassmembers class j$.util.concurrent.ConcurrentHashMap$CounterCell { long value; }
+      -keepclassmembers enum * { ... public static final !synthetic <fields>; }
+      -keeppackagenames java.**
+      -keeppackagenames j$.**
+      -keepclassmembers class j$.util.IntSummaryStatistics { ... }
+      -keepclassmembers class j$.util.LongSummaryStatistics { ... }
+      -keepclassmembers class j$.util.DoubleSummaryStatistics { ... }
+
+  R8 applies it because AGP passes the library with --desugared-lib. At minSdk 26
+  java.time is in the platform, so none of those j$ classes are emitted, and each
+  rule that matches nothing produces one line. Seven lines, seven rules.
+
+  Tried and rejected: -dontnote j$.** — still seven. R8's note filter applies to
+  diagnostics that carry a class; "rule did not match" carries a rule, not a
+  class. (A blanket -dontnote ** was also tried; the Gradle daemon died of OOM in
+  this sandbox before it produced a verdict, and it would hide every real R8 note
+  anyway, so it was not pursued.)
+
+  And the desugaring cannot simply be switched off to make the lines disappear:
+
+      $ strings classes.dex | grep 'j$/time'
+      Lj$/time/DesugarLocalDate;
+
+  LocalDate.ofInstant is Java 9. It is being retargeted, which is exactly what
+  core library desugaring is for at minSdk 26. Removing the dependency would
+  trade seven info lines for a NoSuchMethodError on API 26–32.
+
+  So the fix is documentation: the block above sits in proguard-rules.pro with
+  the reasoning, so nobody spends an afternoon on it again.
+
+  VERIFIED
+
+      $ ./gradlew clean --no-build-cache && ./gradlew assembleRelease --no-build-cache
+      exit 0
+      grep -E "^w: |Warning:" -> no output
+      grep -c "does not match anything" -> 7   (library rules, expected)
+
+  Two traps in verifying this, both worth remembering:
+    - org.gradle.caching=true means clean + assembleRelease restores R8 output
+      FROM-CACHE and prints nothing at all. Use --no-build-cache or the "fixed"
+      log is a lie.
+    - a crashed Gradle daemon also prints nothing. Check the exit code, not the
+      absence of output.
+
+  Numbers after 1.4a
+    Release APK       1,814,621 bytes
+    Warnings          0
+    R8 info lines     7, all from desugar_jdk_libs_configuration
+
+16. REVISION 1.5 — THE SPLASH WAS NEVER STATIC
+----------------------------------------------
+  Report from the device: tapping the icon shows a dark page for a moment, then
+  the date badge, then the calendar. The badge is supposed to be there from the
+  first millisecond.
+
+  WHAT WAS ACTUALLY ON SCREEN
+
+  Android 12+ paints a starting window before the app process exists. Ours had
+  windowSplashScreenAnimatedIcon pointing at a 1x1 transparent vector, so that
+  window was a flat rectangle of window_background (#F4F4F7 light, black dark)
+  for the whole cold start — 300 to 800 ms. Then Compose drew the 104 dp badge,
+  held it 220 ms, and faded it out. Hence: dark page, badge, calendar.
+
+  WHY THE 1.1 ASSUMPTION WAS WRONG
+
+  1.1 recorded "the Android 12 splash icon is a static drawable and cannot know
+  the date". That is only true of the *theme attribute*. Left unset, the icon
+  comes from the component that was launched:
+
+      SplashscreenContentDrawer.makeSplashScreenContentView()
+          final ActivityInfo ai = info.targetActivityInfo != null
+                  ? info.targetActivityInfo : info.taskInfo.topActivityInfo;
+      StartingSurfaceDrawer.addSplashScreenStartingWindow()
+          final int theme = getSplashScreenTheme(windowInfo.splashScreenThemeResId,
+                  activityInfo);   // activityInfo.getThemeResource()
+
+  and Task.getStartingWindowInfo() sets targetActivityInfo to the launched
+  ActivityRecord's info. The launched component is not MainActivity — it is
+  .alias.d{day}_{wd}, which carries @mipmap/ic_launcher_d{day}_{wd}. The date
+  was already in the starting window; the blank vector was hiding it.
+
+  The 217-alias design exists precisely so the date can be shown without the app
+  running (the launcher does it). The starting window is the second consumer of
+  the same fact, and 1.1 paid for a workaround it did not need.
+
+  WHAT CHANGED
+
+    values-v31/themes.xml, values-night-v31/themes.xml
+        windowSplashScreenAnimatedIcon removed; windowSplashScreenBackground
+        stays, so the splash colour still matches the page.
+    res/drawable/ic_splash_blank.xml
+        deleted — nothing referenced it any more.
+    MainActivity
+        LaunchSplash() only when SDK_INT < 31. Below 12 there is no starting
+        window at all, so the Compose badge is still the only thing between the
+        tap and the first frame and must stay.
+
+  WHY THE BADGE IS NOT KEPT ON 12+
+
+  The system draws an adaptive splash icon at its own size, and when the icon's
+  background is close to the window background (#EDEEF1 vs #F4F4F7) it draws
+  only the foreground: the date glyph alone, centred, roughly 190 dp. Drawing a
+  104 dp squircle tile over that is two sizes of the same badge, one after the
+  other, plus 220 ms of extra splash. The system's exit animation already fades
+  the glyph into the calendar; that is the transition every other app has.
+
+  VERIFIED
+
+      $ ./gradlew assembleRelease
+      $ aapt2 dump resources app-release.apk | grep -A6 "style/Theme.YsCalendar"
+        (v31)  size=6  ... 0x0101062c=@color/window_background
+        (night-v31) size=6 ... 0x0101062c=@0x0106000c
+
+      0x0101062d (windowSplashScreenAnimatedIcon) is absent from both bags, and
+      ic_splash_blank no longer appears in the resource table at all.
+
+  Numbers after 1.5
+    Release APK       1,814,136 bytes  (-485, the removed vector and its table entry)
+    Warnings          0
+    R8 info lines     7, all from desugar_jdk_libs_configuration (unchanged)
+
+17. REVISION 1.5a — THE TEST PLUGIN THAT BROKE THE RELEASE
+---------------------------------------------------------
+  The GitHub release workflow died before compiling a line:
+
+      Plugin [id: 'app.cash.paparazzi', version: '1.3.5', apply: false] was not
+      found in any of the following sources:
+      - Gradle Core Plugins / Included Builds / Plugin Repositories
+        Searched in: Google, MavenRepo, Gradle Central Plugin Repository
+
+  WHY IT PASSED HERE AND FAILED THERE
+
+  Paparazzi renders the screenshot suite on the JVM. It is a Gradle plugin, and
+  a Gradle plugin is resolved while the build is being *configured* — before any
+  source is touched. On this machine the marker had been in ~/.gradle for months,
+  so every local build was green. A clean runner asks Maven Central for
+  app.cash.paparazzi.gradle.plugin:1.3.5 and gets nothing.
+
+  The lesson is not "pin a better version". It is that a release build must not
+  depend on a plugin that exists only for tests: the app needs three plugins
+  (AGP, Kotlin, Compose) and now resolves three.
+
+  WHAT WAS REMOVED
+
+      build.gradle.kts       id("app.cash.paparazzi") version "1.3.5" apply false
+      app/build.gradle.kts   id("app.cash.paparazzi")
+                             testImplementation("junit:junit:4.13.2")
+                             androidTestImplementation(composeBom)   (no androidTest/)
+      app/src/test/          ScreenshotTest.kt + snapshots/ -> tools/screenshot-suite/
+
+  The suite is archived rather than deleted: 33 renders and ~500 lines that found
+  four real bugs. tools/screenshot-suite/README.md documents the four steps to
+  bring it back, and warns that snapshots/images/ predates 1.5, so a verify would
+  flag launchSplash.png until it is re-recorded.
+
+  VERIFIED THE WAY CI SEES IT
+
+      $ GRADLE_USER_HOME=/tmp/gh-gradle ./gradlew assembleRelease --no-daemon
+      BUILD SUCCESSFUL in 4m 19s
+      53 actionable tasks: 53 executed
+
+  A cold Gradle home is the only honest test: the warm one hides exactly this
+  class of failure. Log: no `w: ` lines, no `Warning:`, seven R8 info lines from
+  desugar_jdk_libs_configuration as always.
+
+  Numbers after 1.5a
+    Release APK       1,814,136 bytes  (unchanged — the plugin never reached the APK)
+    Plugins resolved  3 (com.android.application, kotlin.android, kotlin.plugin.compose)
+    Test sources      0 in the build, 1 archived
+
+18. REVISION 1.6 — A SAVE THAT COULD NOT EXPLAIN ITSELF
+------------------------------------------------------
+  Report: "when i try to create a new event it says could not save the event",
+  with a logcat filtered to the app's own package. The log contained the launch,
+  a Toast being killed, and no exception — because the app never logged one:
+
+      val result = runCatching { repo.save(fixed, saveScope) }
+      if (result.isSuccess) onSaved() else Toast("Could not save the event")
+
+  One sentence for every failure mode. Read-only calendar, deleted calendar row,
+  rejected column, revoked permission, full disk: same sentence, no log, no
+  stack, no provider message. Nothing in that design can be debugged from a bug
+  report, so the first fix is the reporting.
+
+  WHAT THE PROVIDER ACTUALLY CHECKS (AOSP, CalendarProvider2)
+
+      insertInTransactionInner -> validateEventData(values)
+        calendar_id non-empty            else IAE "Event values must include a calendar_id"
+        eventTimezone non-empty          else IAE "... must include an eventTimezone"
+        DTSTART present                  else IAE "DTSTART cannot be empty."
+        DTEND xor DURATION               else IAE "DTEND and DURATION cannot both be null"
+        RRULE/RDATE parse                else IAE "Invalid recurrence rule: ..."
+
+  baseValues() satisfied all of it, so the row this app writes is valid on AOSP.
+  Whatever rejected it on the device is provider-specific (Samsung's build is the
+  one in use), which is exactly why the message had to reach the user.
+
+  WHAT CHANGED
+
+    writableCalendar(preferred)
+        Re-queries calendars and returns the preferred id only if it still exists
+        AND is writable; otherwise the first writable one; otherwise a freshly
+        created local calendar. A stale id in a draft used to reach the provider
+        and come back as a foreign-key failure.
+
+    insertEvent(values)
+        try full insert -> on any exception, Log.e + retry with
+        REQUIRED_EVENT_COLUMNS (calendar_id, dtstart, dtend, all_day,
+        event_timezone, title, has_alarm) -> re-apply the rest with an update.
+
+    writeExtras(eventId, draft)
+        Reminders and guests are now best-effort. writeReminders() began with an
+        unwrapped delete(), so a throw there aborted save() AFTER the event row
+        existed: "could not save" on screen, event in the provider, duplicate on
+        the next attempt.
+
+    updateExisting(scope = ALL)
+        resolver.update() returning 0 rows is now treated as "the row is gone"
+        and re-inserts, instead of reporting success and losing the edit.
+
+    baseValues()
+        RRULE only when non-blank; STATUS/HAS_ATTENDEE_DATA/SELF_ATTENDEE_STATUS
+        written; DIRTY dropped (the provider sets it for non-sync-adapter callers,
+        and Etar does not write it either).
+
+  UNSIGNED BUILDS
+
+      app/build.gradle.kts:  if (!providers.gradleProperty("unsigned").isPresent)
+                                 signingConfig = signingConfigs.getByName("debug")
+
+      ./gradlew assembleRelease -Punsigned   ->  app-release-unsigned.apk
+
+  The workflow used to sed the signingConfig line out of the build file and then
+  grep to prove it had. That worked, but it also meant the build file in CI was
+  not the build file in the repo, and one reformat would have broken the release
+  silently. The flag does the same thing through the model AGP actually reads.
+
+  VERIFIED
+
+      $ ./gradlew assembleRelease -Punsigned
+      BUILD SUCCESSFUL
+      app-release-unsigned.apk   1,805,944 bytes
+      $ apksigner verify  -> "DOES NOT VERIFY / Missing META-INF/MANIFEST.MF"  (correct)
+      $ zipalign -c -p 4  -> aligned
+      $ aapt2 dump badging -> versionCode 8, versionName 1.6
+
+  Still open: the exact provider message from the device. The next build prints
+  it in the toast and in logcat under tag YsCalendar, so if a save still fails
+  the reason is one screenshot away.
+
+19. REVISION 1.7 — THE NOTIFICATION THAT WAS NEVER ALLOWED TO EXIST
+------------------------------------------------------------------
+  Report: "there is no alarm or notification or anything like that, our app did
+  not even asks for notification permission". An hour later, the same user:
+  "when i manually enabled notification for the app, the app now successfully
+  sends notification".
+
+  That second line is the diagnosis. The reminder engine was fine. Every alarm
+  fired on time, the receiver built a correct notification, and the system
+  dropped it, because POST_NOTIFICATIONS has been a runtime permission since
+  Android 13 and nothing in this app had ever asked for it.
+
+  WHY THERE WAS NO ERROR ANYWHERE
+
+      NotificationManagerCompat.notify(id, notification)
+
+  with the permission denied does not throw. It returns normally and the
+  notification does not exist. The receiver's own guard then returned before
+  that, silently:
+
+      if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(...) != GRANTED) return
+
+  So a logcat filtered to com.ys.calendar showed a launch, a toast, and nothing
+  else — no exception, no warning, no line at all. Compare the icon bug in §16:
+  same shape, a failure that leaves no trace.
+
+  WHAT CHANGED
+
+    reminder/Notifications.kt        one place for the channel, the permission,
+                                     canPost() and the two settings intents
+    Application.onCreate             channel created at startup, so the switch
+                                     exists in system settings before any alarm
+    MainActivity                     POST_NOTIFICATIONS requested once, after the
+                                     calendar permission (two dialogs at the same
+                                     instant gets both denied)
+    SettingsScreen                   "Notification permission" + "Exact alarms"
+                                     rows, re-read on every resume
+    ReminderSheet                    banner when notifications are off
+    ReminderReceiver                 logs permission vs user-switch when it drops
+
+  TWO MORE BUGS FOUND WHILE IN THERE
+
+  1. The "Event reminders" switch was decorative. It wrote
+     settings.notificationsEnabled to DataStore; ReminderScheduler read
+     prefs("ys_reminders").getBoolean("enabled", true) — a key nothing has ever
+     written. Turning reminders off left every alarm armed. The scheduler now
+     reads SettingsRepository.current().
+
+  2. cancelAll() was an empty function with a comment claiming stale alarms would
+     no-op. They do not; they fire and post a notification for a deleted event.
+     PendingIntent identity is (request code, intent filter), extras excluded, so
+     the ids that were armed are now recorded in prefs and cancelled on the next
+     sweep. Toggling reminders off, or deleting an event, now actually silences it.
+
+  CUSTOM OFFSETS
+
+  Reminders.MINUTES is an arbitrary int. The picker offered ten presets, which
+  reads like a platform limit and was a UI one. ReminderSheet ends with
+  "Custom time…": number + unit (min/hours/days), live preview, capped at four
+  weeks. Values already on the event are merged into the list so reopening the
+  sheet does not drop them. core/ReminderText.kt is now the single formatter for
+  the editor, the settings summary and the notification body — three copies that
+  disagreed ("1 hour before" / "60 minutes before" / "in 1 h") are gone.
+
+  THE BUILT-IN CALENDAR
+
+  Two situations, two answers:
+
+    no account       ensureWritableCalendar() creates a local calendar through
+                     the provider's sync-adapter entry point (AOSP does the same)
+    no provider      LocalCalendarStore — SQLite in the app's own storage
+
+  LocalCalendarStore implements calendars, instances, event, reminders, search,
+  save, delete and override rows. It expands recurrence itself
+  (RecurrenceExpander: FREQ, INTERVAL, BYDAY, BYMONTHDAY, COUNT, UNTIL) because
+  there is no Instances table to ask. It does not do guests, EXDATE, RDATE or
+  sync, and it is opened only when probeProvider() finds that
+  content://com.android.calendar does not answer — once per process.
+
+  Branching, not rewriting: each public method in CalendarRepository starts with
+  one `if (!providerAvailable)` line. The provider path is untouched, which
+  matters because it is the path every real phone takes.
+
+  ALSO
+
+  IconUpdateWorker now re-arms reminders. The horizon is 14 days, so a phone that
+  is never unlocked would have stopped reminding after a fortnight; the daily job
+  that already runs for the icon now pushes the horizon forward.
+
+  Numbers after 1.7
+    Release APK       1,822,328 bytes  (+16,384 for the store, the expander and
+                                        the two new settings rows)
+    versionCode       9
+    New source files  3 (Notifications.kt, LocalCalendarStore.kt,
+                         RecurrenceExpander.kt) + ReminderText.kt
+    Warnings          0
+
+
+20. REVISION 2.5 — EVERY MINUTE, NOT EVERY FIFTH
+-----------------------------------------------
+  Request: "custom time in event starts and end section", plus version 2.5 /
+  versionCode 25.
+
+  The time sheet built its minute wheel from (0..59 step 5). That is the same
+  grid Google Calendar and Samsung use, but it is a UI convention, not a rule:
+  DTSTART is milliseconds and the provider stores 18:37 without complaint.
+
+  The bug hiding behind it was worse than the missing choice. The sheet
+  initialised the wheel with
+
+      var minute by remember { mutableIntStateOf(initial.minute / 5 * 5) }
+
+  so opening an event that already sat at 18:37 and pressing Done without
+  touching the wheel rewrote it to 18:35. Editing the title of a 18:37 event
+  silently moved it two minutes earlier — a data change the user never asked
+  for and could not see.
+
+  WHAT CHANGED
+
+      minuteItems   (0..59) instead of (0..59 step 5)
+      initial       initial.minute, no truncation
+      onIndexChange minute = it, no * 5
+
+  Sixty rows in a snapping wheel is fine to fling and is what a clock picker
+  does; the alternative — a five-minute wheel plus a text field — is two
+  controls for one number.
+
+  VERSION
+
+      2.5 / versionCode 25, at the user's request, to match the other apps in
+      the same ROM. No API, data or behaviour change rides along with it.
+
+  Numbers after 2.5
+    Release APK       1,822,328 bytes  (unchanged — the wheel is a list literal)
+    versionCode       25
+    Warnings          0

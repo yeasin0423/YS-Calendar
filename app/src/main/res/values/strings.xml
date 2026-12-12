@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Shown in Settings > Apps, the app info header and the recents card. -->
+    <string name="app_name">YS-Calendar</string>
+    <!-- Shown under the launcher icon: deliberately short so it never truncates. -->
+    <string name="launcher_name">Calendar</string>
+    <string name="shortcut_new_event">New event</string>
+    <string name="shortcut_today">Go to today</string>
+</resources>
